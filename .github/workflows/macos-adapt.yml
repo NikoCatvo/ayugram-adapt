@@ -1,0 +1,124 @@
+name: macos-x86_64-adapt
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - adapt-7.5.4
+    paths:
+      - '.github/workflows/macos-adapt.yml'
+
+concurrency:
+  group: macos-x86_64-adapt
+  cancel-in-progress: false
+
+env:
+  DEPS_TAG: deps-v1
+  REPO: NikoCatvo/ayugram-adapt
+  ROOT: /Users/apple/ayugram-adapt
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 350
+    steps:
+      - name: Runner info
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu hw.memsize
+          df -h /
+          xcode-select -p || true
+          xcrun --show-sdk-path || true
+          ls -la /Library/Developer/CommandLineTools/usr/bin/clang++ || true
+          ls -la /Library/Developer/CommandLineTools/SDKs || true
+
+      - name: Install tools
+        run: |
+          brew install zstd ninja || true
+          which zstd ninja
+
+      - name: Checkout tdesktop (adapt-7.5.4)
+        uses: actions/checkout@v4
+        with:
+          repository: NikoCatvo/ayugram-adapt
+          ref: adapt-7.5.4
+          path: tdesktop
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Download prebuilt deps
+        run: |
+          set -e
+          mkdir -p "$ROOT"
+          cd "$ROOT"
+          for a in ci-deps ci-tools ci-out; do
+            echo "== downloading $a"
+            curl -fL --retry 3 --retry-delay 5 -o "$a.tar.zst" \
+              "https://github.com/${REPO}/releases/download/${DEPS_TAG}/${a}.tar.zst"
+            ls -la "$a.tar.zst"
+          done
+
+      - name: Extract deps
+        run: |
+          set -e
+          cd "$ROOT"
+          tar --zstd -xf ci-deps.tar.zst
+          tar --zstd -xf ci-tools.tar.zst
+          mv "$GITHUB_WORKSPACE/tdesktop" "$ROOT/tdesktop"
+          tar --zstd -xf ci-out.tar.zst -C "$ROOT/tdesktop"
+          mkdir -p "$ROOT/tools/bin"
+          ln -sf "$(which ninja)" "$ROOT/tools/bin/ninja"
+          df -h /
+
+      - name: Normalize mtimes so ninja keeps prebuilt objects
+        run: |
+          set -e
+          cd "$ROOT/tdesktop"
+          # sources -> old timestamp, so extracted .o files (Dec 26) are newer
+          find . -path ./out -prune -o -print0 | xargs -0 touch -t 202611010000
+          ls -la out/build.ninja out/CMakeCache.txt
+          stat -f '%Sm %N' -t '%Y-%m-%d %H:%M:%S' Telegram/SourceFiles/boxes/edit_todo_list_box.cpp
+
+      - name: Ensure SDK path referenced by ninja exists
+        run: |
+          set -e
+          SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk
+          if [ ! -d "$SDK" ]; then
+            REAL=$(xcrun --sdk macosx --show-sdk-path)
+            echo "symlink $SDK -> $REAL"
+            sudo ln -s "$REAL" "$SDK"
+          fi
+          ls -la /Library/Developer/CommandLineTools/SDKs/
+          ls -la /Library/Developer/CommandLineTools/usr/bin/clang++
+
+      - name: Build Telegram (Release, Ninja Multi-Config)
+        run: |
+          set -e
+          cd "$ROOT/tdesktop"
+          CMAKE="$ROOT/tools/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake"
+          "$CMAKE" --version
+          "$CMAKE" --build out --config Release -j 4
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          set -e
+          cd "$ROOT/tdesktop/out/Release"
+          ls -la
+          ls -la AyuGram.app/Contents/MacOS 2>/dev/null || true
+          df -h /
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          if [ -d AyuGram.app ]; then
+            ditto -c -k --sequesterRsrc --keepParent AyuGram.app "$GITHUB_WORKSPACE/dist/AyuGram.app.zip" || true
+            ls -la "$GITHUB_WORKSPACE/dist"
+          fi
+
+      - name: Upload app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuGram-macos-x86_64
+          path: dist/AyuGram.app.zip
+          if-no-files-found: warn
+          retention-days: 7

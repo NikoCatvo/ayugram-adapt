@@ -1,0 +1,205 @@
+name: macos-x86_64-adapt
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - adapt-7.5.4
+    paths:
+      - '.github/workflows/macos-adapt.yml'
+
+concurrency:
+  group: macos-x86_64-adapt
+  cancel-in-progress: false
+
+env:
+  DEPS_TAG: deps-v1
+  REPO: NikoCatvo/ayugram-adapt
+  ROOT: /Users/apple/ayugram-adapt
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 350
+    steps:
+      - name: Runner info
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu hw.memsize
+          df -h /
+          xcode-select -p || true
+          xcrun --show-sdk-path || true
+          ls -la /Library/Developer/CommandLineTools/usr/bin/clang++ || true
+          ls -la /Library/Developer/CommandLineTools/SDKs || true
+
+      - name: Checkout tdesktop (adapt-7.5.4)
+        uses: actions/checkout@v4
+        with:
+          repository: NikoCatvo/ayugram-adapt
+          ref: adapt-7.5.4
+          path: tdesktop
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Verify/repair submodules
+        run: |
+          set -e
+          cd tdesktop
+          for i in 1 2 3; do
+            if git submodule update --init --recursive --force > /tmp/sub.log 2>&1; then
+              echo "submodules ok (attempt $i)"
+              break
+            fi
+            echo "submodule attempt $i failed:"; tail -5 /tmp/sub.log
+            if [ "$i" = "3" ]; then cat /tmp/sub.log; exit 1; fi
+            sleep 10
+          done
+          if git submodule status | grep -q '^-'; then
+            echo "some submodules still missing:"; git submodule status | grep '^-'; exit 1
+          fi
+          echo "all submodules present"
+
+      - name: Download prebuilt deps
+        run: |
+          set -e
+          sudo mkdir -p "$ROOT"
+          sudo chown -R "$(id -un):staff" "$ROOT"
+          cd "$ROOT"
+          for a in ci-deps ci-tools ci-out; do
+            echo "== downloading $a"
+            for try in 1 2 3 4; do
+              if curl -fL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 900 \
+                -o "$a.tar.zst" "https://github.com/${REPO}/releases/download/${DEPS_TAG}/${a}.tar.zst"; then
+                break
+              fi
+              echo "download $a failed (try $try), retrying"; sleep 10
+              if [ "$try" = "4" ]; then echo "giving up on $a"; exit 1; fi
+            done
+            ls -la "$a.tar.zst"
+          done
+
+      - name: Extract deps
+        run: |
+          set -e
+          cd "$ROOT"
+          tar --zstd -xf ci-tools.tar.zst
+          export PATH="$ROOT/tools/bin:$PATH"
+          which zstd ninja
+          zstd --version
+          tar --zstd -xf ci-deps.tar.zst
+          mv "$GITHUB_WORKSPACE/tdesktop" "$ROOT/tdesktop"
+          tar --zstd -xf ci-out.tar.zst -C "$ROOT/tdesktop"
+          df -h /
+
+      - name: Restore incremental out/ cache
+        id: outcache
+        uses: actions/cache/restore@v4
+        with:
+          path: /Users/apple/ayugram-adapt/tdesktop/out
+          key: out-${{ github.run_id }}
+          restore-keys: |
+            out-
+
+      - name: Restore original mtimes (ninja incremental state + PCH stay valid)
+        run: |
+          set -e
+          cd "$ROOT/tdesktop"
+          curl -fL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 300 \
+            -o "$ROOT/ci-mtimes.txt.gz" \
+            "https://github.com/${REPO}/releases/download/${DEPS_TAG}/ci-mtimes.txt.gz"
+          gunzip -f "$ROOT/ci-mtimes.txt.gz"
+          python3 - <<'PY'
+          import os
+          root = "/Users/apple/ayugram-adapt/tdesktop"
+          n = 0
+          bad = 0
+          with open("/Users/apple/ayugram-adapt/ci-mtimes.txt") as f:
+              for line in f:
+                  m, rel = line.rstrip("\n").split("\t", 1)
+                  p = os.path.join(root, rel)
+                  try:
+                      os.utime(p, (int(m), int(m)), follow_symlinks=False)
+                      n += 1
+                  except OSError:
+                      bad += 1
+          print("restored mtimes:", n, "skipped:", bad)
+          PY
+          # widget_helper_rust is already built (out/widget_helper_rust/build.stamp);
+          # ninja only needs its cargo input path to exist, keep it older than the stamp.
+          mkdir -p "$ROOT/ThirdParty/rust/cargo/bin" "$ROOT/ThirdParty/rust/rustup"
+          printf '#!/bin/sh\necho "cargo placeholder (prebuilt artifacts)" >&2\nexit 1\n' > "$ROOT/ThirdParty/rust/cargo/bin/cargo"
+          chmod +x "$ROOT/ThirdParty/rust/cargo/bin/cargo"
+          find "$ROOT/ThirdParty" -print0 | xargs -0 touch -t 202611010000
+          stat -f '%Sm %N' -t '%Y-%m-%d %H:%M:%S' Telegram/lib_base/base/optional.h out/Telegram/CMakeFiles/Telegram.dir/Release/cmake_pch.hxx.pch
+
+      - name: Ensure SDK path referenced by ninja exists
+        run: |
+          set -e
+          SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk
+          if [ ! -d "$SDK" ]; then
+            REAL=$(xcrun --sdk macosx --show-sdk-path)
+            echo "symlink $SDK -> $REAL"
+            sudo ln -s "$REAL" "$SDK"
+          fi
+          ls -la /Library/Developer/CommandLineTools/SDKs/
+          ls -la /Library/Developer/CommandLineTools/usr/bin/clang++
+
+      - name: Build Telegram (Release, Ninja Multi-Config)
+        run: |
+          set -e
+          cd "$ROOT/tdesktop"
+          CMAKE="$ROOT/tools/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake"
+          "$CMAKE" --version
+          # -k 0: keep going after a failing target so a single run reports
+          # every remaining compile error instead of one per 10-min cycle.
+          "$CMAKE" --build out --config Release -j 4 -- -k 0
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          set -e
+          cd "$ROOT/tdesktop/out/Release"
+          ls -la
+          ls -la AyuGram.app/Contents/MacOS 2>/dev/null || true
+          df -h /
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          if [ -d AyuGram.app ]; then
+            ditto -c -k --sequesterRsrc --keepParent AyuGram.app "$GITHUB_WORKSPACE/dist/AyuGram.app.zip" || true
+            ls -la "$GITHUB_WORKSPACE/dist"
+          fi
+
+      - name: Upload app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuGram-macos-x86_64
+          path: dist/AyuGram.app.zip
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Check out/ presence for cache
+        id: outcheck
+        if: always()
+        run: |
+          if [ -d "$ROOT/tdesktop/out/Telegram" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save incremental out/ cache
+        if: always() && steps.outcheck.outputs.ok == 'true' && steps.outcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /Users/apple/ayugram-adapt/tdesktop/out
+          key: out-${{ github.run_id }}
+
+      - name: Prune older out/ caches (keep newest 2)
+        if: always() && steps.outcheck.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100"             -q '.actions_caches[] | select(.key | startswith("out-")) | "\(.id) \(.created_at)"'             | sort -k2 -r | tail -n +3 | awk '{print $1}'             | while read -r id; do
+                [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}" || true
+              done
